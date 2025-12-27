@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <ctype.h>
+#include <math.h>
 #include <SDL.h>
 
 #define ASSERT(_e, ...) if (!(_e)) { fprintf(stderr, __VA_ARGS__); exit(1); }
@@ -105,6 +106,58 @@ static inline u32 abgr_blend(u32 c1, u32 c2, f32 t) {
         g = (u32)(g1 * (1.0f - t) + g2 * t),
         b = (u32)(b1 * (1.0f - t) + b2 * t);
     return 0xFF000000 | (b << 16) | (g << 8) | r;
+}
+
+static inline f32 fractf(f32 x) {
+    return x - floorf(x);
+}
+
+static inline f32 clamp01(f32 x) {
+    return clamp(x, 0.0f, 1.0f);
+}
+
+static inline f32 smoothstep(f32 edge0, f32 edge1, f32 x) {
+    const f32 t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline u32 pack_abgr(u8 r, u8 g, u8 b) {
+    return 0xFF000000 | ((u32)b << 16) | ((u32)g << 8) | r;
+}
+
+static inline u32 futuristic_wall_tex(f32 u, f32 v, int variant) {
+    u = fractf(u);
+    v = fractf(v);
+
+    const f32 panel_u = floorf(u * 4.0f);
+    const f32 panel_v = floorf(v * 2.5f);
+    const f32 panel_alt = fmodf(panel_u + panel_v + variant, 2.0f);
+
+    const f32 stripe = smoothstep(0.48f, 0.5f, fabsf(fractf(u * 8.0f) - 0.5f));
+    const f32 slot = smoothstep(0.47f, 0.5f, fabsf(fractf(v * 6.0f) - 0.5f));
+    const f32 grid = max(stripe, slot);
+
+    const f32 dot_u = fabsf(fractf(u * 6.0f) - 0.5f);
+    const f32 dot_v = fabsf(fractf(v * 6.0f) - 0.5f);
+    const f32 dots = clamp01((0.18f - max(dot_u, dot_v)) * 5.5f);
+
+    const f32 pulse = 0.4f + 0.4f * sinf((u + v + variant * 0.13f) * TAU);
+
+    const f32 base_mix = panel_alt ? 0.72f : 0.35f;
+    const u8 base_r = (u8)(14 + 40 * base_mix);
+    const u8 base_g = (u8)(26 + 80 * base_mix);
+    const u8 base_b = (u8)(44 + 115 * base_mix);
+
+    const u8 glow_r = (u8)(40 + 90 * pulse);
+    const u8 glow_g = (u8)(120 + 70 * pulse);
+    const u8 glow_b = (u8)(180 + 50 * pulse);
+
+    const f32 light_mask = clamp01(max(grid, dots * 0.8f));
+    const u8 r = (u8)(base_r * (1.0f - light_mask) + glow_r * light_mask);
+    const u8 g = (u8)(base_g * (1.0f - light_mask) + glow_g * light_mask);
+    const u8 b = (u8)(base_b * (1.0f - light_mask) + glow_b * light_mask);
+
+    return pack_abgr(r, g, b);
 }
 
 struct wall {
@@ -341,6 +394,7 @@ static void render() {
         for (usize i = 0; i < sector->nwalls; i++) {
             const struct wall *wall =
                 &state.walls.arr[sector->firstwall + i];
+            const int wall_variant = (int)((sector->firstwall + i) % 4);
 
             // translate relative to player and rotate points around player's view
             const v2
@@ -461,15 +515,23 @@ static void render() {
                 if (yf > state.y_lo[x]) {
                     verline(x, state.y_lo[x], yf - 1, 0xFFFF0000);
                     if (yf >= 0 && yf < SCREEN_HEIGHT) {
-                        state.pixels[yf * SCREEN_WIDTH + x] = 
-                            abgr_blend(0xFFFF0000, abgr_mul(0xFFD0D0D0, shade), frac_floor);
+                        const u32 wall_col =
+                            abgr_mul(
+                                futuristic_wall_tex(xp, 0.0f, wall_variant),
+                                shade);
+                        state.pixels[yf * SCREEN_WIDTH + x] =
+                            abgr_blend(0xFFFF0000, wall_col, frac_floor);
                     }
                 }
 
                 if (yc < state.y_hi[x]) {
                     if (yc >= 0 && yc < SCREEN_HEIGHT) {
-                        state.pixels[yc * SCREEN_WIDTH + x] = 
-                            abgr_blend(abgr_mul(0xFFD0D0D0, shade), 0xFF00FFFF, frac_ceil);
+                        const u32 wall_col =
+                            abgr_mul(
+                                futuristic_wall_tex(xp, 1.0f, wall_variant),
+                                shade);
+                        state.pixels[yc * SCREEN_WIDTH + x] =
+                            abgr_blend(wall_col, 0xFF00FFFF, frac_ceil);
                     }
                     verline(x, yc + 1, state.y_hi[x], 0xFF00FFFF);
                 }
@@ -493,7 +555,17 @@ static void render() {
                     state.y_lo[x] =
                         clamp(max(max(yf, nyf), state.y_lo[x]), 0, SCREEN_HEIGHT - 1);
                 } else {
-                    verline(x, yf + 1, yc - 1, abgr_mul(0xFFD0D0D0, shade));
+                    const f32 wall_height = tyc_f - tyf_f;
+                    if (wall_height > 0.0f) {
+                        for (int y = yf + 1; y <= yc - 1; y++) {
+                            const f32 v = (y - tyf_f) / wall_height;
+                            const u32 wall_col =
+                                abgr_mul(
+                                    futuristic_wall_tex(xp, v, wall_variant),
+                                    shade);
+                            state.pixels[y * SCREEN_WIDTH + x] = wall_col;
+                        }
+                    }
                 }
 
                 if (state.sleepy) {

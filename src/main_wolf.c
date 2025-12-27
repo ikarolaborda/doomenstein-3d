@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <math.h>
 #include <SDL.h>
 
 #define ASSERT(_e, ...) if (!(_e)) { fprintf(stderr, __VA_ARGS__); exit(1); }
@@ -20,6 +21,9 @@ typedef ssize_t  isize;
 
 #define SCREEN_WIDTH 384
 #define SCREEN_HEIGHT 216
+
+#define PI 3.14159265359f
+#define TAU (2.0f * PI)
 
 typedef struct v2_s { f32 x, y; } v2;
 typedef struct v2i_s { i32 x, y; } v2i;
@@ -70,6 +74,54 @@ static inline u32 blend_colors(u32 c1, u32 c2, f32 t) {
         g = (u32)(g1 * (1.0f - t) + g2 * t),
         b = (u32)(b1 * (1.0f - t) + b2 * t);
     return 0xFF000000 | (b << 16) | (g << 8) | r;
+}
+
+static inline f32 fractf(f32 x) {
+    return x - floorf(x);
+}
+
+static inline f32 clamp01(f32 x) {
+    return min(max(x, 0.0f), 1.0f);
+}
+
+static inline f32 smoothstep(f32 edge0, f32 edge1, f32 x) {
+    const f32 t = clamp01((x - edge0) / (edge1 - edge0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline u32 pack_abgr(u8 r, u8 g, u8 b) {
+    return 0xFF000000 | ((u32)b << 16) | ((u32)g << 8) | r;
+}
+
+static inline u32 futuristic_wall_tex(f32 u, f32 v, int variant) {
+    u = fractf(u);
+    v = fractf(v);
+
+    const f32 panel_u = floorf(u * 4.0f);
+    const f32 panel_v = floorf(v * 3.0f);
+    const f32 panel_alt = fmodf(panel_u + panel_v + variant, 2.0f);
+
+    const f32 stripe = smoothstep(0.48f, 0.5f, fabsf(fractf(u * 8.0f) - 0.5f));
+    const f32 slot = smoothstep(0.46f, 0.5f, fabsf(fractf(v * 6.0f) - 0.5f));
+    const f32 grid = max(stripe, slot);
+
+    const f32 pulse = 0.35f + 0.35f * sinf((u + v + variant * 0.2f) * TAU);
+
+    const f32 base_mix = panel_alt ? 0.75f : 0.35f;
+    const u8 base_r = (u8)(18 + 50 * base_mix);
+    const u8 base_g = (u8)(30 + 90 * base_mix);
+    const u8 base_b = (u8)(45 + 120 * base_mix);
+
+    u8 glow_r = (u8)(40 + 80 * pulse);
+    u8 glow_g = (u8)(140 + 60 * pulse);
+    u8 glow_b = (u8)(180 + 40 * pulse);
+
+    f32 light_mask = clamp01(grid);
+    const u8 r = (u8)(base_r * (1.0f - light_mask) + glow_r * light_mask);
+    const u8 g = (u8)(base_g * (1.0f - light_mask) + glow_g * light_mask);
+    const u8 b = (u8)(base_b * (1.0f - light_mask) + glow_b * light_mask);
+
+    return pack_abgr(r, g, b);
 }
 
 static void verline(int x, int y0, int y1, u32 color) {
@@ -131,22 +183,10 @@ static void render() {
             hit.val = MAPDATA[ipos.y * MAP_SIZE + ipos.x];
         }
 
-        u32 color;
-        switch (hit.val) {
-        case 1: color = 0xFF0000FF; break;
-        case 2: color = 0xFF00FF00; break;
-        case 3: color = 0xFFFF0000; break;
-        case 4: color = 0xFFFF00FF; break;
-        }
+        const int variant = hit.val;
 
         // darken colors on y-sides
-        if (hit.side == 1) {
-            const u32
-                br = ((color & 0xFF00FF) * 0xC0) >> 8,
-                g  = ((color & 0x00FF00) * 0xC0) >> 8;
-
-            color = 0xFF000000 | (br & 0xFF00FF) | (g & 0x00FF00);
-        }
+        const f32 side_shade = hit.side == 1 ? 0.75f : 1.0f;
 
         hit.pos = (v2) { pos.x + sidedist.x, pos.y + sidedist.y };
 
@@ -166,17 +206,37 @@ static void render() {
         const f32 frac_bot = y1_exact - floorf(y1_exact);
 
         verline(x, 0, max(y0 - 1, 0), 0xFF202020);
-        
+
+        f32 wall_x =
+            hit.side == 0
+                ? state.pos.y + dperp * dir.y
+                : state.pos.x + dperp * dir.x;
+        wall_x -= floorf(wall_x);
+
         if (y0 > 0 && y0 < SCREEN_HEIGHT) {
-            state.pixels[(y0 * SCREEN_WIDTH) + x] = blend_colors(0xFF202020, color, 1.0f - frac_top);
+            const f32 v = 0.0f;
+            const u32 tex =
+                futuristic_wall_tex(wall_x, v, variant);
+            const u32 shaded = blend_colors(0xFF000000, tex, side_shade);
+            state.pixels[(y0 * SCREEN_WIDTH) + x] =
+                blend_colors(0xFF202020, shaded, 1.0f - frac_top);
         }
-        
-        verline(x, y0 + 1, y1 - 1, color);
-        
+
+        for (int y = y0 + 1; y <= y1 - 1; y++) {
+            const f32 v = (y - y0_exact) / h_exact;
+            const u32 tex = futuristic_wall_tex(wall_x, v, variant);
+            state.pixels[(y * SCREEN_WIDTH) + x] =
+                blend_colors(0xFF000000, tex, side_shade);
+        }
+
         if (y1 > 0 && y1 < SCREEN_HEIGHT) {
-            state.pixels[(y1 * SCREEN_WIDTH) + x] = blend_colors(color, 0xFF505050, frac_bot);
+            const f32 v = 1.0f;
+            const u32 tex = futuristic_wall_tex(wall_x, v, variant);
+            const u32 shaded = blend_colors(0xFF000000, tex, side_shade);
+            state.pixels[(y1 * SCREEN_WIDTH) + x] =
+                blend_colors(shaded, 0xFF505050, frac_bot);
         }
-        
+
         verline(x, min(y1 + 1, SCREEN_HEIGHT - 1), SCREEN_HEIGHT - 1, 0xFF505050);
     }
 }
